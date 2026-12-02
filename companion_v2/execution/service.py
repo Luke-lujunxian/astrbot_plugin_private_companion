@@ -14,6 +14,7 @@ from functools import wraps
 import json
 import math
 from logging import getLogger
+from time import monotonic
 from types import MappingProxyType
 from typing import Callable
 from uuid import uuid4
@@ -29,6 +30,20 @@ from .models import (
     ClaimResult, Lane, QUEUED, SideEffect, SupervisorLimits, TERMINAL, TaskClaim, TaskContext,
     TaskError, TaskRecord, TaskRegistration, TaskResult, TaskSpec, WorkerAttempt, WorkerOwnership,
     WorkerStopRecovery, digest, encode, require, stamp,
+)
+from .retention import (
+    ACTIVE_STATES,
+    PERIODIC_HIGH_WATER_RATIO,
+    PERIODIC_LOW_WATER_RATIO,
+    PruneReport,
+    RECENT_BILLING_PROTECT_HOURS,
+    SUBMIT_EVICT_MAX_BATCH,
+    SUBMIT_EVICT_RATIO,
+    UTILIZATION_WARNING_INTERVAL_SECONDS,
+    UTILIZATION_WARNING_RATIO,
+    ensure_retention_indexes,
+    prune_terminal_tasks_in_transaction,
+    task_storage_stats,
 )
 
 
@@ -69,6 +84,7 @@ class TaskSupervisor:
         self.worker_lifecycle = None
         self.execution_guard = None
         self._execution_leases = {}
+        self._last_utilization_warn_at = 0.0
         # A dashboard preview may rebuild an already persisted prompt after a
         # process restart. It may recheck scope/source authority, but it must
         # never acquire or renew an execution lease. Context-local state keeps
@@ -134,6 +150,76 @@ class TaskSupervisor:
             raise TaskError("supervisor_limits_changed", "shared quota configuration differs")
         return row
 
+    def _maybe_warn_utilization(self, connection, total: int, *, active: int | None = None, force: bool = False) -> None:
+        limit = max(1, int(self.limits.retained_tasks))
+        threshold = max(1, int(math.ceil(limit * UTILIZATION_WARNING_RATIO)))
+        if total < threshold:
+            return
+        now_mono = monotonic()
+        if not force and self._last_utilization_warn_at and (now_mono - self._last_utilization_warn_at) < UTILIZATION_WARNING_INTERVAL_SECONDS:
+            return
+        if active is None:
+            active_list = ", ".join(f"'{state}'" for state in ACTIVE_STATES)
+            active = int(
+                connection.execute(f"SELECT COUNT(*) FROM execution_tasks WHERE state IN ({active_list})").fetchone()[0]
+            )
+        if active < threshold and total < limit:
+            return
+        self._last_utilization_warn_at = now_mono
+        logger.warning(
+            "[CompanionV2] 任务存储占用偏高 total=%d active=%d terminal=%d limit=%d active_pct=%.1f%%",
+            total,
+            active,
+            max(0, total - active),
+            limit,
+            (active * 100.0) / limit,
+        )
+
+    def storage_stats(self) -> dict:
+        """Return indexed task storage utilization diagnostics."""
+        with self.runtime.read_snapshot() as connection:
+            return task_storage_stats(connection, limits=self.limits)
+
+    def prune_terminal_tasks(
+        self,
+        *,
+        retention_days: int | None = None,
+        high_water_ratio: float | None = PERIODIC_HIGH_WATER_RATIO,
+        low_water_ratio: float | None = PERIODIC_LOW_WATER_RATIO,
+        max_total: int | None = None,
+        max_delete: int | None = None,
+        recent_protect_hours: int = RECENT_BILLING_PROTECT_HOURS,
+        emergency_evict: bool = False,
+        protect_asset_tasks: bool = True,
+        now: datetime | None = None,
+    ) -> PruneReport:
+        """Reclaim oldest prunable terminal tasks in a single FK-safe transaction."""
+        limit = int(self.limits.retained_tasks)
+        high_water_total = None
+        low_water_total = None
+        if high_water_ratio is not None:
+            high_water_total = max(1, int(math.ceil(limit * float(high_water_ratio))))
+        if low_water_ratio is not None:
+            low_water_total = max(0, min(limit - 1 if limit > 1 else 0, int(limit * float(low_water_ratio))))
+        with self.runtime.transaction() as connection:
+            if self.generation is not None:
+                self._active()
+            ensure_retention_indexes(connection)
+            report = prune_terminal_tasks_in_transaction(
+                connection,
+                now=now or self._now(),
+                retention_days=retention_days,
+                max_total=max_total,
+                high_water_total=high_water_total,
+                low_water_total=low_water_total,
+                max_delete=max_delete,
+                recent_protect_hours=recent_protect_hours,
+                emergency_evict=emergency_evict,
+                protect_asset_tasks=protect_asset_tasks,
+            )
+            self._maybe_warn_utilization(connection, report.remaining_total)
+            return report
+
     @outcome
     def start(self, *, expected_generation: int) -> int:
         if type(expected_generation) is not int or expected_generation < 0:
@@ -142,22 +228,61 @@ class TaskSupervisor:
             row = connection.execute("SELECT * FROM task_supervisor WHERE singleton = 1").fetchone()
             if (row["generation"] if row else 0) != expected_generation:
                 raise TaskError("supervisor_generation_conflict", "another supervisor already started")
+            ensure_retention_indexes(connection)
+            now = self._now()
+            current = asdict(self.limits)
+            retained_before = int(connection.execute("SELECT COUNT(*) FROM execution_tasks").fetchone()[0])
+            high_water = max(1, int(math.ceil(current["retained_tasks"] * PERIODIC_HIGH_WATER_RATIO)))
+            if retained_before >= current["retained_tasks"] or retained_before >= high_water:
+                low_water = max(
+                    0,
+                    min(
+                        current["retained_tasks"] - 1 if current["retained_tasks"] > 1 else 0,
+                        int(current["retained_tasks"] * PERIODIC_LOW_WATER_RATIO),
+                    ),
+                )
+                # Self-heal saturated or lowered-capacity stores before evaluating limits
+                # so accumulated terminal history never bricks startup.
+                startup_prune = prune_terminal_tasks_in_transaction(
+                    connection,
+                    now=now,
+                    max_total=low_water,
+                    recent_protect_hours=RECENT_BILLING_PROTECT_HOURS,
+                    emergency_evict=retained_before >= current["retained_tasks"],
+                )
+                if startup_prune.tasks_deleted:
+                    logger.info(
+                        "[CompanionV2] 启动任务历史自愈清理完成 pruned=%d child_rows=%d before=%d after=%d limit=%d",
+                        startup_prune.tasks_deleted,
+                        startup_prune.child_rows_deleted,
+                        retained_before,
+                        startup_prune.remaining_total,
+                        current["retained_tasks"],
+                    )
             if row and row["limits_json"] != encode(self.limits):
                 previous = json.loads(row["limits_json"])
-                current = asdict(self.limits)
-                # background_slots is a pure dynamic concurrency cap and can be
-                # adjusted safely in either direction without invalidating queued
-                # or retained tasks; other capacities stay increase-only.
+                # background_slots is a pure dynamic concurrency cap and retained_tasks
+                # is a bounded history ring-buffer cap: both can be adjusted in either
+                # direction once non-prunable rows fit inside retained_tasks. Lane
+                # foreground slots and queue reservations remain increase-only.
                 capacity_compatible = (
                     set(previous) == set(current)
                     and all(
                         type(previous[key]) is int
-                        and (key == "background_slots" and value >= 1 or previous[key] <= value)
+                        and (
+                            (key in ("background_slots", "retained_tasks") and value >= 1)
+                            or previous[key] <= value
+                        )
                         for key, value in current.items()
                     )
                 )
-                retained = connection.execute("SELECT COUNT(*) FROM execution_tasks").fetchone()[0]
-                if not capacity_compatible or retained > current["retained_tasks"]:
+                active_list = ", ".join(f"'{state}'" for state in ACTIVE_STATES)
+                active_retained = int(
+                    connection.execute(
+                        f"SELECT COUNT(*) FROM execution_tasks WHERE state IN ({active_list})"
+                    ).fetchone()[0]
+                )
+                if not capacity_compatible or active_retained > current["retained_tasks"]:
                     raise TaskError("supervisor_limits_changed", "only safe task capacity increases can be adopted at startup")
                 # A larger lane or queue budget does not invalidate retained
                 # work. The new generation still fences previous supervisors;
@@ -166,7 +291,9 @@ class TaskSupervisor:
             connection.execute("""INSERT INTO task_supervisor VALUES (1, ?, ?, ?)
                 ON CONFLICT(singleton) DO UPDATE SET generation = excluded.generation,
                 limits_json = excluded.limits_json,
-                started_at = excluded.started_at""", (generation, encode(self.limits), stamp(self._now())))
+                started_at = excluded.started_at""", (generation, encode(self.limits), stamp(now)))
+            retained_after = int(connection.execute("SELECT COUNT(*) FROM execution_tasks").fetchone()[0])
+            self._maybe_warn_utilization(connection, retained_after)
         self.generation = generation
         return generation
 
@@ -351,7 +478,22 @@ class TaskSupervisor:
                 self._execution_leases.pop(row["task_id"], None)
                 finished = getattr(self.execution_guard, "finished", None)
                 if finished is not None:
-                    finished(TaskSpec.restore(data["spec"]), self.registrations[row["kind"]].definition, state)
+                    entry = self.registrations.get(row["kind"])
+                    if entry is None:
+                        logger.warning(
+                            "[CompanionV2] 任务终止跳过未注册类型的守卫回调 task=%s kind=%s state=%s",
+                            row["task_id"], row["kind"], state,
+                        )
+                    else:
+                        try:
+                            spec = TaskSpec.restore(data["spec"])
+                        except (KeyError, TypeError, ValueError) as error:
+                            logger.warning(
+                                "[CompanionV2] 任务终止跳过损坏规格的守卫回调 task=%s kind=%s state=%s error_type=%s",
+                                row["task_id"], row["kind"], state, type(error).__name__,
+                            )
+                        else:
+                            finished(spec, entry.definition, state)
             return self._row(row["task_id"])
 
     @outcome
@@ -381,12 +523,44 @@ class TaskSupervisor:
                 raise TaskError("task_id_conflict", "task ID already exists")
             if not now < spec.deadline_at <= now + timedelta(days=7):
                 raise TaskError("task_deadline_invalid", "new tasks require a future deadline within seven days")
-            total = connection.execute("SELECT COUNT(*) FROM execution_tasks").fetchone()[0]
             queued = connection.execute("""SELECT COUNT(*) FROM execution_tasks
                 WHERE lane = ? AND state IN ('created', 'admitted', 'running', 'retry_scheduled', 'cancelling')""",
                 (definition.lane.value,)).fetchone()[0]
-            if total >= self.limits.retained_tasks or queued >= self.limits.queued_per_lane:
+            if queued >= self.limits.queued_per_lane:
                 raise TaskError("task_queue_full", "bounded task storage or this lane's queue is full")
+            total = int(connection.execute("SELECT COUNT(*) FROM execution_tasks").fetchone()[0])
+            if total >= self.limits.retained_tasks:
+                evict_batch = max(1, min(SUBMIT_EVICT_MAX_BATCH, int(self.limits.retained_tasks * SUBMIT_EVICT_RATIO)))
+                evict_target = max(0, min(self.limits.retained_tasks - 1, self.limits.retained_tasks - evict_batch))
+                pruned = prune_terminal_tasks_in_transaction(
+                    connection,
+                    now=now,
+                    max_total=evict_target,
+                    max_delete=max(total - evict_target, evict_batch),
+                    recent_protect_hours=RECENT_BILLING_PROTECT_HOURS,
+                    emergency_evict=True,
+                )
+                total = pruned.remaining_total
+                active_total = pruned.remaining_active
+                if pruned.tasks_deleted:
+                    logger.info(
+                        "[CompanionV2] 任务提交触发历史终态自动淘汰 pruned=%d child_rows=%d remaining=%d active=%d limit=%d",
+                        pruned.tasks_deleted,
+                        pruned.child_rows_deleted,
+                        total,
+                        active_total,
+                        self.limits.retained_tasks,
+                    )
+                if active_total >= self.limits.retained_tasks:
+                    self._maybe_warn_utilization(connection, total, active=active_total)
+                    raise TaskError("task_queue_full", "bounded task storage or this lane's queue is full")
+                if total >= self.limits.retained_tasks:
+                    # Remaining excess rows are all protected terminal records (e.g. pending
+                    # deliveries, judge_pending contacts, or album-asset tasks): warn without
+                    # deadlocking active work needed to drain them.
+                    self._maybe_warn_utilization(connection, total, active=active_total)
+            else:
+                self._maybe_warn_utilization(connection, total)
             self._validate_inputs(entry, spec, now)
             self._check_execution(spec, definition, submitting=True)
             data = {"spec": asdict(spec), "definition_hash": digest(definition), "definition": asdict(definition),
@@ -724,6 +898,80 @@ class TaskSupervisor:
                 return self._record(row)
             return self._record(self._change(row, state, reason, self._now()))
 
+    def _recover_row(self, row, now: datetime) -> None:
+        claim = TaskClaim(row["task_id"], row["attempt_id"], row["generation"])
+        attempt = self._attempt(claim)
+        data = json.loads(attempt["record_json"])
+        if data["started_at"] is not None:
+            self._change(row, "uncertain", "worker_lost", now)
+            task_data = json.loads(row["record_json"])
+            definition_data = task_data.get("definition") if isinstance(task_data, dict) else None
+            if isinstance(definition_data, dict) and definition_data.get("side_effect") == SideEffect.NONE.value:
+                data["capacity_release"] = "superseded_read_only_generation"
+                self._save_attempt(attempt, data, release_capacity=True)
+        else:
+            data.update(finished_at=stamp(now), stopped_proof="not_started")
+            self._save_attempt(attempt, data, stopped=True)
+            try:
+                entry, _, _ = self._authorize(row, now)
+                state = "retry_scheduled" if row["attempt_no"] < entry.definition.max_attempts else "dead_letter"
+                reason = "recovered_before_start" if state == "retry_scheduled" else "attempt_budget_exhausted"
+            except TaskError as error:
+                state, reason = "failed", error.code
+            if row["deadline_at"] <= stamp(now):
+                state, reason = "expired", "deadline_before_start"
+            self._change(row, state, reason, now, generation=self.generation, next_run_at=stamp(now))
+
+    def _quarantine_unrecoverable_row(self, row, now: datetime) -> bool:
+        """Persist one corrupt or orphaned task as terminal without aborting recovery."""
+        try:
+            with self.runtime.transaction() as connection:
+                attempt = connection.execute(
+                    "SELECT * FROM execution_attempts WHERE attempt_id = ? AND task_id = ?",
+                    (row["attempt_id"], row["task_id"]),
+                ).fetchone()
+                started = True
+                if attempt is not None:
+                    try:
+                        attempt_data = json.loads(attempt["record_json"])
+                        started = not isinstance(attempt_data, dict) or attempt_data.get("started_at") is not None
+                    except (TypeError, ValueError):
+                        started = True
+                    if not started:
+                        attempt_data.update(finished_at=stamp(now), stopped_proof="not_started")
+                        connection.execute(
+                            "UPDATE execution_attempts SET record_json = ?, slot_held = 0 WHERE attempt_id = ?",
+                            (encode(attempt_data), attempt["attempt_id"]),
+                        )
+                try:
+                    task_data = json.loads(row["record_json"])
+                    if not isinstance(task_data, dict):
+                        task_data = {}
+                except (TypeError, ValueError):
+                    task_data = {}
+                state = "uncertain" if started else "failed"
+                reason = "recovery_corrupt_record"
+                task_data["reason"] = reason
+                updated = connection.execute(
+                    """UPDATE execution_tasks SET revision = revision + 1, state = ?, updated_at = ?,
+                       record_json = ? WHERE task_id = ? AND revision = ?""",
+                    (state, stamp(now), encode(task_data), row["task_id"], row["revision"]),
+                )
+                if updated.rowcount != 1:
+                    return False
+                connection.execute(
+                    "INSERT INTO execution_events VALUES (?, ?, ?, ?, ?)",
+                    (row["task_id"], row["revision"] + 1, state, reason, stamp(now)),
+                )
+                self._execution_leases.pop(row["task_id"], None)
+                return True
+        except Exception as error:
+            logger.error(
+                "[CompanionV2] 隔离损坏任务记录失败 task=%s kind=%s error_type=%s",
+                row["task_id"], row["kind"], type(error).__name__,
+            )
+            return False
+
     @outcome
     def recover(self, *, limit: int = 32) -> tuple[str, ...]:
         """A bounded controller sweep. Never replay work that might have submitted."""
@@ -739,28 +987,21 @@ class TaskSupervisor:
                 (self.generation, stamp(now), limit)).fetchall()
             changed = []
             for row in rows:
-                claim = TaskClaim(row["task_id"], row["attempt_id"], row["generation"])
-                attempt = self._attempt(claim)
-                data = json.loads(attempt["record_json"])
-                if data["started_at"] is not None:
-                    self._change(row, "uncertain", "worker_lost", now)
-                    task_data = json.loads(row["record_json"])
-                    if task_data["definition"]["side_effect"] == SideEffect.NONE.value:
-                        data["capacity_release"] = "superseded_read_only_generation"
-                        self._save_attempt(attempt, data, release_capacity=True)
-                else:
-                    data.update(finished_at=stamp(now), stopped_proof="not_started")
-                    self._save_attempt(attempt, data, stopped=True)
-                    try:
-                        entry, _, _ = self._authorize(row, now)
-                        state = "retry_scheduled" if row["attempt_no"] < entry.definition.max_attempts else "dead_letter"
-                        reason = "recovered_before_start" if state == "retry_scheduled" else "attempt_budget_exhausted"
-                    except TaskError as error:
-                        state, reason = "failed", error.code
-                    if row["deadline_at"] <= stamp(now):
-                        state, reason = "expired", "deadline_before_start"
-                    self._change(row, state, reason, now, generation=self.generation, next_run_at=stamp(now))
-                changed.append(row["task_id"])
+                try:
+                    with self.runtime.transaction():
+                        self._recover_row(row, now)
+                    changed.append(row["task_id"])
+                except Exception as error:
+                    logger.warning(
+                        "[CompanionV2] 恢复单个遗留任务失败，降级标记终态 task=%s kind=%s error_type=%s",
+                        row["task_id"], row["kind"], type(error).__name__,
+                    )
+                    logger.debug(
+                        "[CompanionV2][开发者追踪] 恢复单个遗留任务异常 task=%s kind=%s",
+                        row["task_id"], row["kind"], exc_info=True,
+                    )
+                    if self._quarantine_unrecoverable_row(row, now):
+                        changed.append(row["task_id"])
             return tuple(changed)
 
     @outcome

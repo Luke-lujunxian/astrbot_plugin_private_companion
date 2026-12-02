@@ -13,6 +13,8 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone as utc_timezone
 import inspect
 import json
+from logging import getLogger
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 from companion_v2.host.tick_budget import StagedOffload
@@ -47,10 +49,7 @@ from companion_v2.host.background import BackgroundCoordinator
 from companion_v2.memory.checkpoints import MemoryCheckpointRecovery
 from companion_v2.memory.reflection_jobs import MemoryReflectionJobs
 from companion_v2.memory.scheduling import MemorySchedule, next_due as memory_next_due
-from companion_v2.references.daily_outfit import (
-    DailyOutfitPhotos,
-    KIND as DAILY_OUTFIT_KIND,
-)
+from companion_v2.references.daily_outfit import DailyOutfitPhotos
 from companion_v2.role_work.growth.progress import (
     GrowthProgressService,
     KIND as GROWTH_PROGRESS_KIND,
@@ -1173,28 +1172,48 @@ async def advance_phone_actions_async(pa: PhoneActionService):
     return await _run_staged(stage_phone_actions(pa), pa.advance)
 
 
+_STATE_BINDING_BOOT_GRACE_SECONDS = 2.0
+logger = getLogger(__name__)
+
+
 def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
     """Prepare state patrol, schedule sweep, and preflight SQLite IO for off-loop execution."""
     if not uses_default_method(sm, StateMaintenance, "advance"):
         return None
     if sm.closed:
         return StagedOffload("skip")
-    reaped_updates = []
-    for key, worker in tuple(sm.workers.items()):
-        if worker.done():
-            del sm.workers[key]
-            if not worker.cancelled():
-                error = worker.exception()
-                sm.results[key] = (
-                    {"state": "failed", "code": getattr(error, "code", "state_worker_failed")}
-                    if error
-                    else worker.result()
-                )
-                schedule_key = sm.worker_schedules.pop(key, None)
-                if schedule_key is not None:
-                    reaped_updates.append((encode(sm.results[key]), schedule_key))
+    reaped_updates = sm.collect_reaped_workers()
+    reaped_persisted = [False]
+    claimed_schedule: list[tuple[str, int, str, str] | None] = [None]
     has_active_workers = bool(sm.workers)
     active_worker_keys = frozenset(sm.workers)
+    started_monotonic = getattr(getattr(sm, "app", None), "_started_monotonic", None)
+
+    def _restore_claimed_schedule() -> None:
+        claimed = claimed_schedule[0]
+        if claimed is None:
+            return
+        claimed_schedule[0] = None
+        schedule_key, schedule_revision, original_next_at, pushed_next_at = claimed
+        try:
+            with sm.runtime.transaction() as connection:
+                restored = connection.execute(
+                    "UPDATE role_state_schedules SET next_at = ? "
+                    "WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1",
+                    (original_next_at, schedule_key, pushed_next_at, schedule_revision),
+                )
+            if restored.rowcount:
+                sm._scan_after = None
+                logger.info(
+                    "[CompanionV2] 状态维护派发遇并发或中止，已回滚下次计划时间 schedule=%s",
+                    schedule_key[:12],
+                )
+        except Exception as error:
+            logger.warning(
+                "[CompanionV2] 状态维护计划时间回滚跳过 schedule=%s error_type=%s",
+                schedule_key[:12],
+                type(error).__name__,
+            )
 
     def scan_state():
         from companion_v2.external_ownership import registry_for
@@ -1205,12 +1224,8 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
         except Exception:
             pass
         if reaped_updates:
-            with sm.runtime.transaction() as connection:
-                for encoded_result, schedule_key in reaped_updates:
-                    connection.execute(
-                        "UPDATE role_state_schedules SET result_json = ? WHERE context_key = ?",
-                        (encoded_result, schedule_key),
-                    )
+            sm.persist_reaped_workers(reaped_updates)
+            reaped_persisted[0] = True
         sm.patrol()
         if has_active_workers:
             return None, False
@@ -1221,6 +1236,11 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
             ORDER BY next_at, context_key LIMIT 16""",
             (after[0], after[0], after[0], after[1]) if after else (None, None, None, None),
         )
+        in_boot_grace = (
+            not sm.bindings
+            and isinstance(started_monotonic, (int, float))
+            and (monotonic() - started_monotonic) < _STATE_BINDING_BOOT_GRACE_SECONDS
+        )
         for row in rows:
             sm._scan_after = (row["next_at"], row["context_key"])
             now = sm.tasks.now()
@@ -1229,6 +1249,13 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
             context = TaskContext.restore(json.loads(row["context_json"]))
             active_binding = sm._current_role_binding(context)
             if active_binding is None:
+                if in_boot_grace:
+                    sm._scan_after = None
+                    logger.debug(
+                        "[CompanionV2] 启动宽限期内暂缓状态维护上下文预检 schedule=%s",
+                        row["context_key"][:12],
+                    )
+                    return None, False
                 sm._record_preflight(
                     row, context, state="waiting", code="state_role_context_unavailable", stage="binding"
                 )
@@ -1274,6 +1301,16 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                             (stamp(deferred_until), row["context_key"], row["next_at"], row["revision"]),
                         )
                     continue
+                if not sm._is_manual_queued(row):
+                    quiet_until = sm._dialogue_debounce_until(context, now)
+                    if quiet_until is not None:
+                        with sm.runtime.transaction() as connection:
+                            connection.execute(
+                                """UPDATE role_state_schedules SET next_at = ?
+                                WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1""",
+                                (stamp(quiet_until), row["context_key"], row["next_at"], row["revision"]),
+                            )
+                        continue
                 context, instruction, guard = sm._conversation_anchor((context, instruction, guard), now)
                 sm._clear_preflight(context)
                 idle_reason = sm._idle_skip_reason(context, settings, token, now)
@@ -1308,12 +1345,15 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                             )
                     continue
                 sm._budget_checks.pop(context.key, None)
+                if sm.workers:
+                    return None, False
+                pushed_next_at = stamp(now + timedelta(minutes=settings["maintenance_minutes"]))
                 with sm.runtime.transaction() as connection:
                     updated = connection.execute(
                         "UPDATE role_state_schedules SET next_at = ? "
                         "WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1",
                         (
-                            stamp(now + timedelta(minutes=settings["maintenance_minutes"])),
+                            pushed_next_at,
                             row["context_key"],
                             row["next_at"],
                             row["revision"],
@@ -1321,8 +1361,9 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                     )
                     if not updated.rowcount:
                         continue
+                claimed_schedule[0] = (row["context_key"], row["revision"], row["next_at"], pushed_next_at)
                 request_id = "state-period-" + digest([context.key, row["revision"], row["next_at"]])
-                return (context, instruction, request_id, row["context_key"]), False
+                return (context, instruction, request_id, row["context_key"], row["revision"]), False
             except TaskError as error:
                 sm._record_preflight(row, context, state="blocked", code=error.code, stage=stage)
                 continue
@@ -1332,17 +1373,29 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
         return None, True
 
     def apply_state(scanned):
+        if reaped_updates and not reaped_persisted[0]:
+            sm.requeue_reaped_workers(reaped_updates)
         launch_spec, notify_more = scanned
         if launch_spec is not None and not sm.closed and not sm.workers:
-            context, instruction, request_id, schedule_key = launch_spec
+            claimed_schedule[0] = None
+            context, instruction, request_id, schedule_key, schedule_revision = launch_spec
             worker = asyncio.create_task(sm.run(context, instruction, request_id))
             sm.workers[context.key] = worker
-            sm.worker_schedules[context.key] = schedule_key
+            sm.worker_schedules[context.key] = (schedule_key, schedule_revision)
             worker.add_done_callback(lambda done: sm.app.notify())
+        elif launch_spec is not None:
+            _restore_claimed_schedule()
+            if not sm.closed:
+                sm.app.notify()
         elif notify_more:
             sm.app.notify()
 
-    return StagedOffload("offload", scan=scan_state, apply=apply_state)
+    def cleanup_state():
+        if reaped_updates and not reaped_persisted[0]:
+            sm.requeue_reaped_workers(reaped_updates)
+        _restore_claimed_schedule()
+
+    return StagedOffload("offload", scan=scan_state, apply=apply_state, cleanup=cleanup_state)
 
 
 async def advance_state_maintenance_async(sm: StateMaintenance) -> None:
@@ -1475,30 +1528,9 @@ def stage_daily_outfit(do: DailyOutfitPhotos) -> StagedOffload | None:
                         continue
                 if do.app.state_maintenance.foreground_busy(context):
                     continue
-                now = do.app.now()
-                do._allowed(context, now)
-                if do.port is None or not do.port.outfit_image_route(context, do._identity(context, now)):
-                    raise TaskError("daily_outfit_image_unavailable", "the role has no active Image route")
-                req_day, _, _ = do._day(context, now)
-                req_key = do._key(context, req_day)
-                task_id = "outfit-" + digest([req_key, "automatic"])
-                with do.runtime.transaction() as connection:
-                    doc = do._read(req_key)
-                    active = do._task(doc.get("task_id"))
-                    existing = do._task(task_id)
-                    if active and active.state not in TERMINAL:
-                        task = active
-                    elif existing or doc:
-                        continue
-                    else:
-                        spec = TaskSpec(
-                            task_id, context, DAILY_OUTFIT_KIND, task_id, task_id,
-                            now, now + timedelta(minutes=15),
-                        )
-                        do._write(connection, req_key, {"task_id": task_id, "photo": doc.get("photo")})
-                        task = require(do.app.tasks.submit(spec))
-                if task.state in ("created", "retry_scheduled"):
-                    return req_key, task
+                prepared = do.prepare_request(context, at=do.app.now())
+                if prepared is not None and prepared[1].state in ("created", "retry_scheduled"):
+                    return prepared
             except TaskError:
                 continue
         return None

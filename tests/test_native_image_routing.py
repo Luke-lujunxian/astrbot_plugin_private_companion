@@ -1,18 +1,21 @@
 """The model catalog follows the operations enabled by V2 image routes."""
 
+import asyncio
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import AsyncMock, patch
 
 from astrbot_host.native_extensions import NativeExtensionRegistry
 from astrbot_host.native_extensions.builtins import BundledNativeLease
 from astrbot_host.native_extensions.image_native.adapter import PLUGIN_ID
-from astrbot_host.native_extensions.image_native.backends import NativeTransportBackend
+from astrbot_host.native_extensions.image_native.backends import GuardedClient, NativeTransportBackend
 from astrbot_host.native_extensions.image_native.comfyui_service import ComfyUIService
 from astrbot_host.native_extensions.image_native.extension import ImageExtensionAPI
 from astrbot_host.native_extensions.image_native.output_configuration import settings as image_settings
+from astrbot_host.native_extensions.image_native.output_routing import OutputRoutingBackend
 from astrbot_host.native_extensions.image_native.types import ImageInvocation, NativeImageError, ReferenceImage
 from companion_v2.capabilities.models import FurnitureDescriptor
 from companion_v2.product import PRODUCT_VERSION
@@ -192,6 +195,39 @@ class NativeImageRoutingTests(unittest.TestCase):
 
         self.assertEqual(asyncio.run(check()), 73)
 
+    @staticmethod
+    def comfyui_config():
+        workflow = {
+            "1": {"class_type": "Prompt", "inputs": {"text": ""}},
+            "2": {"class_type": "RandomNoise", "inputs": {"noise_seed": 231}},
+            "3": {"class_type": "Save", "inputs": {"prompt": ["1", 0], "noise": ["2", 0]}},
+        }
+        fields = {
+            "positive_prompt": {"node_id": "1", "input_name": "text", "kind": "prompt", "mode": "replace"},
+            "seed_stage": {"node_id": "2", "input_name": "noise_seed", "kind": "number", "mode": "replace"},
+        }
+        return {"base_url": "http://127.0.0.1:8188",
+                "workflows": {"generate": {"workflow": workflow, "mapping": {"fields": fields, "output_node": "3"}}}}
+
+    def test_comfyui_mapping_failure_keeps_field_detail_before_submission(self):
+        config = self.comfyui_config()
+        mapping = config["workflows"]["generate"]["mapping"]
+        mapping["fields"]["height"] = {"node_id": "2", "input_name": "height", "kind": "number"}
+        backend = OutputRoutingBackend({"enabled": True, "backend": "comfyui", "comfyui": config},
+                                       Path(self.temporary.name))
+        definitions = {"Prompt": {"input": {"required": {"text": ["STRING"]}}},
+                       "RandomNoise": {}, "Save": {"output_node": True}}
+        request = ImageInvocation("scope", "broken-workflow", "broken-workflow", "origin", "generate", "测试")
+        dispatch = AsyncMock()
+        with patch.object(GuardedClient, "request", AsyncMock(return_value=definitions)) as http:
+            with self.assertRaises(NativeImageError) as failure:
+                asyncio.run(backend.execute(request, (), dispatch))
+        self.assertEqual(failure.exception.code, "native_workflow_mapping_invalid")
+        self.assertIn("height 指向不存在或不影响输出的输入", failure.exception.diagnostics[0]["detail"])
+        self.assertFalse(failure.exception.unconfirmed)
+        http.assert_awaited_once_with("GET", "/object_info")
+        dispatch.assert_not_awaited()
+
     def test_sd_webui_uses_generate_and_edit_parameter_overrides(self):
         backend = NativeTransportBackend("sd_webui", {
             "base_url": "http://127.0.0.1:7860", "timeout_seconds": 60,
@@ -291,6 +327,12 @@ class NativeImageRoutingTests(unittest.TestCase):
                 endpoint = {**self.endpoint("primary", "image-v1"), "platform": "auto", "base_url": url}
                 self.assertEqual(resolve_platform(endpoint), expected)
                 self.assertEqual(OnlineImageBackend(endpoint).operations, operations)
+
+    def test_openai_images_exclusions_are_merged_into_supported_prompt(self):
+        from astrbot_host.native_extensions.image_native.output_routing import _prompt_with_exclusions
+        final = _prompt_with_exclusions("portrait", "watermark, extra fingers")
+        self.assertEqual(final, "portrait\nAvoid: watermark, extra fingers")
+        self.assertNotIn("negative_prompt", {"prompt": final})
 
     def test_dashscope_root_routes_to_native_multimodal_and_compatible_path_stays_openai(self):
         from astrbot_host.native_extensions.image_native.output_routing import (
